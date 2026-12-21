@@ -1,10 +1,24 @@
 # BoxTrack
 
+**One order in. Every box numbered, labelled and tracked.**
+
+![Creating an order for six boxes: the app makes six barcode stickers, then the dashboard and analytics update](docs/order-to-stickers.gif)
+
 A box/order/invoice inventory tracker for Zajil Fiber Glass, built as a PWA.
 
 The backend is written in **Python (FastAPI)** with **SQLite** (swappable to
 Postgres) and real-time sync over **WebSockets**. It replaces what used to
 be a Firebase (Firestore + Auth) backend.
+
+## Follow one order
+
+Noon asks for six delivery boxes. Here is what happens next:
+
+1. Someone picks **Noon**, types **6** and presses **Generate boxes + stickers**.
+2. The app creates six boxes, each with its own serial number.
+3. Six stickers appear, each with a barcode for the scanner and a QR code for a phone.
+4. Everyone else who has the app open sees the new boxes at once, with no refresh.
+5. The dashboard, sales and audit history update by themselves.
 
 ## Screenshots
 
@@ -14,11 +28,32 @@ be a Firebase (Firestore + Auth) backend.
 | ![Stickers](docs/screenshots/stickers.png) Auto-generated barcode stickers per box | ![Sales & Revenue](docs/screenshots/sales-revenue.png) Sales & revenue tracking |
 | ![Analytics](docs/screenshots/analytics.png) Analytics dashboard | ![Sign up](docs/screenshots/auth.png) Auth & role setup |
 
+## Who can do what
+
+| | Employee | Admin |
+|---|:---:|:---:|
+| Look up, add and update boxes | Yes | Yes |
+| Print stickers | Yes | Yes |
+| Orders, sales and analytics | | Yes |
+| Invoices and customers | | Yes |
+| Read the audit history | | Yes |
+| Delete records and change roles | | Yes |
+
+The server checks this on every request, so hiding a button is never the only thing protecting the data.
+
 ## Project structure
 
 ```
 backend/     Python API - auth, data storage, real-time sync
 frontend/    The PWA itself (index.html + service worker + icons)
+```
+
+```mermaid
+flowchart LR
+    A["Phone, laptop<br>and warehouse PC"] <-->|live updates| B["FastAPI backend<br>checks who may do what"]
+    B --> C[("SQLite or<br>Postgres")]
+    A --> D["Label printer"]
+    E["Barcode scanner"] --> A
 ```
 
 ## How it works
@@ -39,6 +74,13 @@ frontend/    The PWA itself (index.html + service worker + icons)
   fresh contents of a collection to every connected client whenever
   something changes, so multiple people using the app at once see each
   other's changes immediately - no polling, no page refresh.
+
+### Changing the engine while the car keeps driving
+
+The app was already about 6,000 lines long when its backend moved from
+Firebase to Python. Instead of rewriting all of it, the new backend speaks the
+old one's language:
+
 - **Frontend integration** - `frontend/api-client.js` is a small shim that
   exposes the same function names the app's ~6,000 lines of existing logic
   already called (`onSnapshot`, `setDoc`, `signInWithEmailAndPassword`,
@@ -94,8 +136,13 @@ pytest
   Railway, a VPS with `uvicorn`/`gunicorn`, etc). Set the `DATABASE_URL`
   environment variable to a Postgres connection string for production use
   instead of SQLite, set `JWT_SECRET` to a long random value, and set
-  `ALLOWED_ORIGINS` to your frontend's URL (see `backend/.env.example`).
+  `ALLOWED_ORIGINS` to your frontend's URL (see `backend/.env.example`). Until
+  you set it, CORS allows every site (`*`), which is only meant for local use.
 - **Frontend**: any static host works (GitHub Pages, Netlify, Vercel,
   Render static sites). After deploying the backend, update the
   `apiBase` fallback URL near the top of `frontend/index.html`'s script
   to point at your backend's public URL.
+
+## The story behind it
+
+BoxTrack grew out of my internship at Green Spring Recycling in summer 2026.
