@@ -1,19 +1,49 @@
+import hmac
 import os
+import secrets
 import time
+from pathlib import Path
+
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from database import get_db
 from models import User
 
-JWT_SECRET = os.environ.get("JWT_SECRET", "dev-secret-change-me-in-production")
+
+
+def _load_jwt_secret() -> str:
+    """Use JWT_SECRET if it is set, otherwise create a random one for this
+    machine and keep it in a git-ignored file. There is no built-in default:
+    a secret that is published in the source lets anyone forge a login."""
+    secret = os.environ.get("JWT_SECRET", "").strip()
+    if secret:
+        return secret
+    path = Path(__file__).parent / ".jwt_secret"
+    if path.exists():
+        return path.read_text().strip()
+    secret = secrets.token_urlsafe(48)
+    path.write_text(secret)
+    path.chmod(0o600)
+    return secret
+
+
+JWT_SECRET = _load_jwt_secret()
+
+# People who know this code can sign up as an admin. It is only ever checked
+# here on the server. Leave it empty to turn admin sign-up off.
+ADMIN_SIGNUP_CODE = os.environ.get("ADMIN_SIGNUP_CODE", "").strip()
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_SECONDS = 60 * 60 * 24 * 30  # 30 days
 
 _bearer = HTTPBearer(auto_error=False)
+
+
+def is_valid_admin_code(code: str) -> bool:
+    return bool(ADMIN_SIGNUP_CODE) and hmac.compare_digest(code.encode(), ADMIN_SIGNUP_CODE.encode())
 
 
 def hash_password(password: str) -> str:

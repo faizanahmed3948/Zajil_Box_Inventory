@@ -7,10 +7,13 @@ venv/
 # Env / secrets
 .env
 backend/.env
+backend/.jwt_secret
 
 # SQLite DB (created on first run)
 boxtrack.db
 backend/boxtrack.db
+
+.pytest_cache/
 
 # OS junk
 .DS_Store

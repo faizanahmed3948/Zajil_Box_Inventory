@@ -1,11 +1,12 @@
 // BoxTrack service worker — app-shell caching only.
-// Firebase requests (and any other cross-origin request) are left alone
-// so real-time Firestore listeners keep working normally.
+// Requests to the backend (and any other cross-origin request) are left alone
+// so live updates keep working normally.
 
-const CACHE_VERSION = 'boxtrack-v7';
+const CACHE_VERSION = 'boxtrack-v8';
 const APP_SHELL = [
   './',
   './index.html',
+  './api-client.js',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png',
@@ -36,7 +37,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
 
-  // Only handle same-origin GET requests — leave Firebase, Google Fonts,
+  // Only handle same-origin GET requests — leave the backend, Google Fonts,
   // and everything else untouched.
   if (request.method !== 'GET' || new URL(request.url).origin !== self.location.origin) {
     return;
