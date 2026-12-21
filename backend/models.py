@@ -54,4 +54,4 @@ class Document(Base):
     data = Column(JSON, nullable=False, default=dict)
 
     def as_doc(self) -> dict:
-        return {"id": self.doc_id, **(self.data or {})}
+        return {**(self.data or {}), "id": self.doc_id}

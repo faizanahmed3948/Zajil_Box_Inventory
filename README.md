@@ -25,6 +25,11 @@ frontend/    The PWA itself (index.html + service worker + icons)
 
 - **Auth** - email/password accounts with JWT bearer tokens. Passwords are
   hashed with bcrypt, never stored in plain text.
+- **Roles** - employees can look up, add and update boxes. Orders, sales,
+  invoices, customers, the audit log and user roles are for admins. The
+  backend enforces this on every request and on live updates.
+- **Audit log** - append-only: entries cannot be edited or deleted, and the
+  server records who made them and when.
 - **Data** - a small generic document store (SQLAlchemy models in
   `backend/models.py`): every record (a box, an order, an invoice, ...) is
   a JSON document keyed by collection name + id. This keeps the API tiny
@@ -68,30 +73,29 @@ Open `http://localhost:8090/index.html`. It already points at
 `http://localhost:8000` for the backend when running on `localhost`/
 `127.0.0.1`, so signing up and logging in should work immediately.
 
-The first account you create can be made an Admin at signup by checking
-"Register as Admin" and entering the access code found near the top of
-`frontend/index.html`'s script (`ADMIN_CODE`) - change this code before
-sharing the app with anyone.
+### 3. Create an admin account
+
+Copy `backend/.env.example` to `backend/.env`, set `ADMIN_SIGNUP_CODE` to a
+code of your choice and restart the backend. Then sign up in the app, tick
+"I'm registering as an Admin" and enter that code. While the code is empty,
+admin sign-up is switched off.
+
+### Tests
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+pytest
+```
 
 ## Deploying
 
 - **Backend**: any host that runs a Python/ASGI app works (Render, Fly.io,
   Railway, a VPS with `uvicorn`/`gunicorn`, etc). Set the `DATABASE_URL`
   environment variable to a Postgres connection string for production use
-  instead of SQLite, and set `JWT_SECRET` to a long random value (see
-  `backend/.env.example`).
+  instead of SQLite, set `JWT_SECRET` to a long random value, and set
+  `ALLOWED_ORIGINS` to your frontend's URL (see `backend/.env.example`).
 - **Frontend**: any static host works (GitHub Pages, Netlify, Vercel,
   Render static sites). After deploying the backend, update the
   `apiBase` fallback URL near the top of `frontend/index.html`'s script
   to point at your backend's public URL.
-
-## Notes
-
-- CORS is wide open (`allow_origins=["*"]`) for simplicity - tighten this
-  in `backend/main.py` if you deploy somewhere the API is publicly
-  reachable and you want to restrict which frontends can call it.
-- Admin/employee permissions are enforced the same way the previous
-  version handled them: mostly client-side, with the exception of
-  reassigning another user's role, which requires an admin token
-  server-side. Treat this as an internal tool rather than a public-facing
-  one unless you harden the permission checks further.

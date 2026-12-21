@@ -10,8 +10,9 @@ BoxTrack API - a small Python backend replacing Firebase.
   mirroring the "live snapshot" behaviour the frontend used to get from
   Firestore.
 """
+import os
+import re
 import time
-from typing import Any
 
 from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,7 +22,7 @@ from database import Base, engine, get_db
 from models import User, Document, new_id
 from auth import (
     hash_password, verify_password, create_token,
-    get_current_user, require_admin, decode_token_for_ws,
+    get_current_user, require_admin, decode_token_for_ws, is_valid_admin_code,
 )
 from ws_manager import manager
 
@@ -29,9 +30,13 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="BoxTrack API")
 
+# Comma-separated list of sites allowed to call the API. "*" is fine for
+# local use; set your real frontend URL when you deploy.
+ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -42,6 +47,14 @@ app.add_middleware(
 # fields (password hashes) rather than free-form JSON.
 COLLECTIONS = {"boxes", "orders", "auditLog", "invoices", "customers", "companies", "settings"}
 
+# Employees can look up, add and update boxes. Everything commercial is for
+# admins. These rules match what the frontend shows each role, but they are
+# enforced here so they cannot be skipped by calling the API directly.
+EMPLOYEE_READ = {"boxes", "companies", "settings"}
+EMPLOYEE_WRITE = {"boxes"}
+ROLES = {"employee", "admin"}
+DOC_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
 
 def _doc_list(db: Session, collection: str) -> list[dict]:
     rows = db.query(Document).filter(Document.collection == collection).all()
@@ -49,12 +62,13 @@ def _doc_list(db: Session, collection: str) -> list[dict]:
 
 
 async def _broadcast_collection(db: Session, collection: str):
-    await manager.broadcast({"channel": collection, "type": "collection", "docs": _doc_list(db, collection)})
+    await manager.broadcast({"channel": collection, "type": "collection", "docs": _doc_list(db, collection)},
+                            admin_only=collection not in EMPLOYEE_READ)
 
 
 async def _broadcast_users(db: Session):
     rows = db.query(User).all()
-    await manager.broadcast({"channel": "users", "type": "collection", "docs": [u.as_doc() for u in rows]})
+    await manager.broadcast({"channel": "users", "type": "collection", "docs": [u.as_doc() for u in rows]}, admin_only=True)
 
 
 async def _broadcast_settings_business(db: Session):
@@ -81,16 +95,19 @@ def signup(body: dict, db: Session = Depends(get_db)):
     email = (body.get("email") or "").strip().lower()
     password = body.get("password") or ""
     display_name = body.get("displayName") or ""
+    admin_code = (body.get("adminCode") or "").strip()
     if not email or not password:
         raise HTTPException(status_code=400, detail={"code": "auth/invalid-email", "message": "Email and password are required."})
     if len(password) < 6:
         raise HTTPException(status_code=400, detail={"code": "auth/weak-password", "message": "Password must be at least 6 characters."})
+    if admin_code and not is_valid_admin_code(admin_code):
+        raise HTTPException(status_code=403, detail={"code": "auth/invalid-admin-code", "message": "Incorrect admin access code."})
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=400, detail={"code": "auth/email-already-in-use", "message": "This email is already registered."})
 
     user = User(
         uid=new_id(), email=email, password_hash=hash_password(password),
-        display_name=display_name, role="employee", created_at=int(time.time() * 1000),
+        display_name=display_name, role="admin" if admin_code else "employee", created_at=int(time.time() * 1000),
     )
     db.add(user)
     db.commit()
@@ -124,12 +141,14 @@ async def update_me(body: dict, user: User = Depends(get_current_user), db: Sess
 
 # ── Users (admin-managed roles) ─────────────────────────────────────────
 @app.get("/api/users")
-def list_users(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_users(_admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     return [u.as_doc() for u in db.query(User).all()]
 
 
 @app.get("/api/users/{uid}")
 def get_user(uid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if uid != user.uid and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
     row = db.query(User).filter(User.uid == uid).first()
     if not row:
         raise HTTPException(status_code=404, detail="Not found")
@@ -138,8 +157,8 @@ def get_user(uid: str, user: User = Depends(get_current_user), db: Session = Dep
 
 @app.put("/api/users/{uid}")
 async def put_user(uid: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Self-service profile upsert - mirrors the app's fallback that creates
-    a missing 'users' profile doc for the signed-in account."""
+    """Update a profile's display name. Roles are never changed here: that
+    goes through the admin-only PATCH below."""
     if uid != user.uid and user.role != "admin":
         raise HTTPException(status_code=403, detail="Cannot write another user's profile")
     row = db.query(User).filter(User.uid == uid).first()
@@ -147,21 +166,24 @@ async def put_user(uid: str, body: dict, user: User = Depends(get_current_user),
         raise HTTPException(status_code=404, detail="Not found")
     if "displayName" in body:
         row.display_name = body["displayName"] or ""
-    if "role" in body:
-        row.role = body["role"]
     db.commit()
     await _broadcast_users(db)
     return row.as_doc()
 
 
 @app.patch("/api/users/{uid}")
-async def patch_user_role(uid: str, body: dict, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+async def patch_user_role(uid: str, body: dict, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     row = db.query(User).filter(User.uid == uid).first()
     if not row:
         raise HTTPException(status_code=404, detail="Not found")
     if "role" in body:
+        if body["role"] not in ROLES:
+            raise HTTPException(status_code=400, detail="Unknown role")
+        if uid == admin.uid:
+            raise HTTPException(status_code=400, detail="You cannot change your own role")
         row.role = body["role"]
     db.commit()
+    manager.set_role(uid, row.role)
     await _broadcast_users(db)
     return row.as_doc()
 
@@ -173,20 +195,37 @@ def health():
 
 # ── Generic document collections (boxes, orders, auditLog, invoices, ── #
 # ── customers, companies, settings) ─────────────────────────────────── #
-def _check_collection(collection: str):
+def _check_read(collection: str, user: User):
     if collection not in COLLECTIONS:
         raise HTTPException(status_code=404, detail=f"Unknown collection '{collection}'")
+    if user.role != "admin" and collection not in EMPLOYEE_READ:
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+
+def _check_write(collection: str, user: User, doc_id: str | None = None, deleting: bool = False):
+    if collection not in COLLECTIONS:
+        raise HTTPException(status_code=404, detail=f"Unknown collection '{collection}'")
+    if collection == "auditLog":
+        raise HTTPException(status_code=403, detail="The audit log is append-only")
+    if user.role != "admin" and (deleting or collection not in EMPLOYEE_WRITE):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    if doc_id is not None and not DOC_ID.match(doc_id):
+        raise HTTPException(status_code=400, detail="Invalid document id")
 
 
 @app.get("/api/{collection}")
-def list_docs(collection: str, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    _check_collection(collection)
+def list_docs(collection: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _check_read(collection, user)
     return _doc_list(db, collection)
 
 
 @app.post("/api/{collection}")
-async def create_doc(collection: str, body: dict, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    _check_collection(collection)
+async def create_doc(collection: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if collection == "auditLog":
+        # Anyone signed in can add an entry, but the server says who and when.
+        body = {**body, "user": user.email, "role": user.role, "ts": int(time.time() * 1000)}
+    else:
+        _check_write(collection, user)
     doc_id = new_id()
     row = Document(collection=collection, doc_id=doc_id, data=body)
     db.add(row)
@@ -196,8 +235,8 @@ async def create_doc(collection: str, body: dict, _user: User = Depends(get_curr
 
 
 @app.get("/api/{collection}/{doc_id}")
-def get_doc(collection: str, doc_id: str, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    _check_collection(collection)
+def get_doc(collection: str, doc_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _check_read(collection, user)
     row = db.query(Document).filter(Document.collection == collection, Document.doc_id == doc_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="Not found")
@@ -205,9 +244,9 @@ def get_doc(collection: str, doc_id: str, _user: User = Depends(get_current_user
 
 
 @app.put("/api/{collection}/{doc_id}")
-async def set_doc(collection: str, doc_id: str, body: dict, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def set_doc(collection: str, doc_id: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Full replace, creating the document if it doesn't exist yet (setDoc)."""
-    _check_collection(collection)
+    _check_write(collection, user, doc_id)
     row = db.query(Document).filter(Document.collection == collection, Document.doc_id == doc_id).first()
     if row:
         row.data = body
@@ -220,9 +259,9 @@ async def set_doc(collection: str, doc_id: str, body: dict, _user: User = Depend
 
 
 @app.patch("/api/{collection}/{doc_id}")
-async def merge_doc(collection: str, doc_id: str, body: dict, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def merge_doc(collection: str, doc_id: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Partial merge update, creating the doc if missing (updateDoc / setDoc-merge)."""
-    _check_collection(collection)
+    _check_write(collection, user, doc_id)
     row = db.query(Document).filter(Document.collection == collection, Document.doc_id == doc_id).first()
     if row:
         merged = dict(row.data or {})
@@ -237,8 +276,8 @@ async def merge_doc(collection: str, doc_id: str, body: dict, _user: User = Depe
 
 
 @app.delete("/api/{collection}/{doc_id}")
-async def delete_doc(collection: str, doc_id: str, _user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    _check_collection(collection)
+async def delete_doc(collection: str, doc_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _check_write(collection, user, doc_id, deleting=True)
     row = db.query(Document).filter(Document.collection == collection, Document.doc_id == doc_id).first()
     if row:
         db.delete(row)
@@ -257,7 +296,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             await websocket.close(code=4401)
             return
 
-        await manager.connect(websocket)
+        await manager.connect(websocket, user.uid, user.role)
         # Clients do an initial REST fetch for each collection before opening
         # this socket, so no initial snapshot is sent here - just live pushes.
         try:
@@ -268,4 +307,3 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
     finally:
         await manager.disconnect(websocket)
         db.close()
-

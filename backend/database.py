@@ -6,8 +6,12 @@ environment variable to point at Postgres/MySQL/etc. in production -
 SQLAlchemy handles the rest without any code changes.
 """
 import os
+
+from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, declarative_base
+
+load_dotenv()  # read backend/.env if there is one
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./boxtrack.db")
 

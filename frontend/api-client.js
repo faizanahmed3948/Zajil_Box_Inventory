@@ -19,7 +19,6 @@ let token = localStorage.getItem(TOKEN_KEY) || null;
 let currentUser = null;      // { uid, email, displayName }
 let authListeners = [];
 let authReady = false;
-let authReadyWaiters = [];
 
 let ws = null;
 let wsShouldReconnect = false;
@@ -62,17 +61,16 @@ async function resolveInitialAuth() {
     try {
       const me = await apiFetch('/api/auth/me');
       currentUser = { uid: me.uid, email: me.email, displayName: me.displayName || '' };
-    } catch (_) {
-      setSession(null, null);
+    } catch (e) {
+      // Only throw the saved login away if the server says it is no longer
+      // valid. If the server is just unreachable, keep it for next time.
+      if (e.status === 401) setSession(null, null);
     }
   }
   authReady = true;
-  authReadyWaiters.forEach(fn => fn());
-  authReadyWaiters = [];
   notifyAuthListeners();
   if (currentUser) connectWS();
 }
-const initialAuthPromise = resolveInitialAuth();
 
 // ── WebSocket (real-time) ─────────────────────────────────────────────
 function connectWS() {
@@ -105,6 +103,9 @@ function disconnectWS() {
 export function initializeApp(config) {
   apiBase = config.apiBase || '';
   wsBase = config.wsBase || apiBase.replace(/^http/, 'ws');
+  // Must run after apiBase is set, otherwise the saved login is checked against
+  // the wrong address and everyone is signed out on every page refresh.
+  resolveInitialAuth();
   return { apiBase, wsBase };
 }
 export function getFirestore(app) { return { __db: true }; }
@@ -113,8 +114,7 @@ export function getAuth(app) { return { __auth: true }; }
 // ── Auth ───────────────────────────────────────────────────────────────
 export function onAuthStateChanged(auth, cb) {
   authListeners.push(cb);
-  if (authReady) queueMicrotask(() => cb(currentUser));
-  else authReadyWaiters.push(() => cb(currentUser));
+  if (authReady) queueMicrotask(() => cb(currentUser)); // otherwise resolveInitialAuth() calls it
   return () => { authListeners = authListeners.filter(fn => fn !== cb); };
 }
 
@@ -126,8 +126,10 @@ export async function signInWithEmailAndPassword(auth, email, password) {
   return { user: currentUser };
 }
 
-export async function createUserWithEmailAndPassword(auth, email, password) {
-  const res = await apiFetch('/api/auth/signup', { method: 'POST', body: JSON.stringify({ email, password }) });
+// displayName and adminCode are optional extras Firebase does not have. Sending
+// them with the sign-up means the account has the right name and role at once.
+export async function createUserWithEmailAndPassword(auth, email, password, { displayName = '', adminCode = '' } = {}) {
+  const res = await apiFetch('/api/auth/signup', { method: 'POST', body: JSON.stringify({ email, password, displayName, adminCode }) });
   setSession(res.token, { uid: res.user.uid, email: res.user.email, displayName: res.user.displayName || '' });
   connectWS();
   notifyAuthListeners();

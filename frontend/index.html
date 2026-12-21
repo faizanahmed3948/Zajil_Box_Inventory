@@ -2485,7 +2485,7 @@ input[type=checkbox].refurb-check {
       <div class="bill-page">
 
         <div id="cust-perm-warning" style="display:none;background:rgba(210,153,34,0.12);border:1px solid var(--amber);color:var(--amber);border-radius:8px;padding:12px 14px;font-size:13px;margin-bottom:14px;">
-          Couldn't load saved customers — this is usually a Firestore security rules issue. Make sure your rules allow read/write on the <code>customers</code> collection the same way they already do for <code>invoices</code>.
+          Couldn't load saved customers. Check that the backend is running and that you are signed in as an admin, then reload the page.
         </div>
 
         <div class="bill-toolbar">
@@ -2583,7 +2583,7 @@ input[type=checkbox].refurb-check {
             <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.6;">
               <strong>Employees</strong> can add boxes, generate barcodes, update box status, and export data.
               <strong>Admins</strong> can additionally delete boxes, clear all data, remove saved locations, and manage other users' roles.
-              This check runs in the app itself — for full security, mirror the same admin/employee rule in your Firestore security rules so it's enforced on the server too.
+              The backend enforces these rules, so they apply even if someone calls the API directly.
             </p>
           </div>
         </div>
@@ -3014,10 +3014,9 @@ const db   = getFirestore(app);
 const auth = getAuth(app);
 
 // ── Roles ──────────────────────────────────────────
-// Anyone who knows this code can register as Admin. Change it whenever you like —
-// just tell your trusted staff the new code. For real server-side enforcement,
-// mirror this admin/employee check in the backend's route permissions too.
-const ADMIN_CODE = "ZAJIL-ADMIN-2026";
+// Roles are decided and enforced by the backend. The checks in this file only
+// decide what to show. The admin access code lives in the backend's .env file
+// (ADMIN_SIGNUP_CODE), never here, because anyone can read this page's source.
 let currentRole      = 'employee';
 let currentUserEmail = '';
 let currentUid       = null;
@@ -3043,18 +3042,10 @@ onAuthStateChanged(auth, async user => {
     document.getElementById('user-pill').style.display      = 'flex';
     document.getElementById('signout-btn').style.display    = 'block';
 
-    // Fetch role from Firestore 'users' collection (default to employee if missing)
+    // Fetch the role from the backend (default to employee if that fails)
     try {
       const uDoc = await getDoc(doc(db, 'users', user.uid));
-      if (uDoc.exists()) {
-        currentRole = uDoc.data().role === 'admin' ? 'admin' : 'employee';
-      } else {
-        currentRole = 'employee';
-        await setDoc(doc(db, 'users', user.uid), {
-          email: user.email || '', displayName: user.displayName || '',
-          role: 'employee', createdAt: Date.now()
-        });
-      }
+      currentRole = uDoc.exists() && uDoc.data().role === 'admin' ? 'admin' : 'employee';
     } catch(e) {
       console.error('Role fetch failed, defaulting to employee:', e);
       currentRole = 'employee';
@@ -3099,6 +3090,7 @@ async function doLogin() {
     await signInWithEmailAndPassword(auth, email, pass);
   } catch(e) {
     showAuthError('login', friendlyAuthError(e.code));
+  } finally {
     btn.disabled = false; btn.textContent = 'Sign in';
   }
 }
@@ -3113,23 +3105,21 @@ async function doSignup() {
   document.getElementById('signup-error').style.display = 'none';
   if (!email || !pass) { showAuthError('signup', 'Email and password are required.'); return; }
   if (pass.length < 6) { showAuthError('signup', 'Password must be at least 6 characters.'); return; }
-  if (wantsAdmin && adminCode !== ADMIN_CODE) { showAuthError('signup', 'Incorrect admin access code.'); return; }
-  const role = (wantsAdmin && adminCode === ADMIN_CODE) ? 'admin' : 'employee';
+  if (wantsAdmin && !adminCode) { showAuthError('signup', 'Enter the admin access code.'); return; }
   btn.disabled = true; btn.textContent = 'Creating account…';
   try {
-    const cred = await createUserWithEmailAndPassword(auth, email, pass);
-    if (name) await updateProfile(cred.user, { displayName: name });
-    await setDoc(doc(db, 'users', cred.user.uid), {
-      email, displayName: name || '', role, createdAt: Date.now()
-    });
+    await createUserWithEmailAndPassword(auth, email, pass, { displayName: name, adminCode: wantsAdmin ? adminCode : '' });
   } catch(e) {
     showAuthError('signup', friendlyAuthError(e.code));
+  } finally {
     btn.disabled = false; btn.textContent = 'Create account';
   }
 }
 
 async function doSignOut() {
   await signOut(auth);
+  // Start clean, so the next person on this device never sees the last user's data
+  location.reload();
 }
 
 // ── User management (admin only) ──────────────────
@@ -3144,8 +3134,8 @@ function startUsersListener() {
     el.innerHTML = list.length ? list.map(u => `
       <div class="user-row">
         <div class="u-info">
-          <span class="u-email">${u.email || '(no email)'}${u.uid === currentUid ? ' (you)' : ''}</span>
-          <span class="u-sub">${u.displayName || '—'}</span>
+          <span class="u-email">${escapeHtml(u.email || '(no email)')}${u.uid === currentUid ? ' (you)' : ''}</span>
+          <span class="u-sub">${escapeHtml(u.displayName || '—')}</span>
         </div>
         <select onchange="updateUserRole('${u.uid}', this.value)" ${u.uid === currentUid ? 'disabled title="You cannot change your own role"' : ''}>
           <option value="employee" ${u.role !== 'admin' ? 'selected' : ''}>Employee</option>
@@ -3182,6 +3172,7 @@ function friendlyAuthError(code) {
     'auth/wrong-password':           'Incorrect password.',
     'auth/invalid-credential':       'Incorrect email or password.',
     'auth/email-already-in-use':     'This email is already registered. Try signing in.',
+    'auth/invalid-admin-code':      'Incorrect admin access code.',
     'auth/weak-password':            'Password must be at least 6 characters.',
     'auth/too-many-requests':        'Too many attempts. Please wait and try again.',
     'auth/network-request-failed':   'Network error. Check your connection.',
@@ -3197,7 +3188,7 @@ let locations = JSON.parse(localStorage.getItem('bt_locs')     || '[]');
 let currentId = null;
 let unsubscribe = null;
 let ordersUnsub = null;
-let auditLog    = [];   // full permanent audit history, synced from Firestore (never capped, never auto-deleted)
+let auditLog    = [];   // full permanent audit history, synced from the backend (never capped, never auto-deleted)
 let auditUnsub  = null;
 let auditActiveRange = 'all';
 let salesActiveRange = 'all';
@@ -3247,14 +3238,21 @@ function startBackendSync() {
       renderTable();
       renderBarcodesPage();
     },
-    err => { console.error('Firestore error:', err); setSyncBadge('error'); }
+    err => { console.error('Sync error:', err); setSyncBadge('error'); }
   );
 
-  ordersUnsub = onSnapshot(
+  // Everything below except client companies and business details is admin-only
+  // on the backend, so employees skip it.
+  if (isAdmin()) ordersUnsub = onSnapshot(
     collection(db, 'orders'),
     snapshot => {
       orders = [];
-      snapshot.forEach(d => orders.push({ id: d.id, ...d.data() }));
+      snapshot.forEach(d => {
+        const o = { id: d.id, ...d.data() };
+        // orderId ends up inside onclick="" handlers, so only accept plain ids
+        if (!/^[\w.:-]+$/.test(o.orderId || '')) o.orderId = d.id;
+        orders.push(o);
+      });
       orders.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       refreshCounts();
       renderOrdersPage();
@@ -3264,7 +3262,7 @@ function startBackendSync() {
 
   // Permanent audit trail — every event ever logged, synced live, never capped
   if (auditUnsub) auditUnsub();
-  auditUnsub = onSnapshot(
+  if (isAdmin()) auditUnsub = onSnapshot(
     query(collection(db, 'auditLog'), orderBy('ts', 'desc')),
     snapshot => {
       auditLog = [];
@@ -3276,7 +3274,7 @@ function startBackendSync() {
 
   // Invoices (Billing)
   if (invoicesUnsub) invoicesUnsub();
-  invoicesUnsub = onSnapshot(
+  if (isAdmin()) invoicesUnsub = onSnapshot(
     collection(db, 'invoices'),
     snapshot => {
       invoices = [];
@@ -3291,7 +3289,7 @@ function startBackendSync() {
 
   // Saved customers (auto-filled on invoices, managed on the Customers page)
   if (customersUnsub) customersUnsub();
-  customersUnsub = onSnapshot(
+  if (isAdmin()) customersUnsub = onSnapshot(
     collection(db, 'customers'),
     snapshot => {
       customers = [];
@@ -3454,7 +3452,7 @@ function viewOrderBoxes(orderId) {
   renderTable();
 }
 
-// ── Save (Firestore) ──────────────────────────────
+// ── Save  ──────────────────────────────
 async function saveBox(box) {
   const { id, ...data } = box;
   await setDoc(doc(db, 'boxes', id), data);
@@ -3463,7 +3461,7 @@ async function removeBox(id) {
   await deleteDoc(doc(db, 'boxes', id));
 }
 function save() {
-  // activity & locations stay local; boxes go to Firestore via saveBox/removeBox
+  // activity & locations stay local; boxes go to the backend via saveBox/removeBox
   localStorage.setItem('bt_activity', JSON.stringify(activity));
   refreshCounts();
 }
@@ -3473,7 +3471,7 @@ function log(msg, color) {
   activity.unshift({ ts, msg, color: color || 'green' });
   if (activity.length > 100) activity.pop();
   localStorage.setItem('bt_activity', JSON.stringify(activity));
-  // Permanent audit trail (Firestore, uncapped, survives "clear all" and device changes)
+  // Permanent audit trail (backend, uncapped, survives "clear all" and device changes)
   addDoc(collection(db, 'auditLog'), {
     ts,
     msg,
@@ -3630,7 +3628,7 @@ function renderBarcodesPage() {
   grid.innerHTML = filtered.map(b => `
     <div class="barcode-card">
       ${buildStickerHTML(b, 'bcp')}
-      <div class="bc-meta">${b.type || 'Box'} · ${badge(b.status)}<br/>${[b.location,b.shelf,b.slot].filter(Boolean).join(' · ') || 'No location set'}</div>
+      <div class="bc-meta">${escapeHtml(b.type || 'Box')} · ${badge(b.status)}<br/>${escapeHtml([b.location,b.shelf,b.slot].filter(Boolean).join(' · ') || 'No location set')}</div>
       <div class="bc-actions">
         <button onclick="downloadBarcodePNG('${b.id}')">Download sticker PNG</button>
         <button onclick="openDetail('${b.id}')">View box</button>
@@ -3827,7 +3825,12 @@ function selectCompany(name, el) {
   document.getElementById('f-company').value = name;
 }
 function escapeHtml(s) {
-  return (s || '').toString().replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  return (s ?? '').toString().replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+// Activity messages are saved as text with <strong> around the key part.
+// Escape everything, then put back only that one tag.
+function safeLogHtml(msg) {
+  return escapeHtml(msg).replace(/&lt;(\/?)strong&gt;/g, '<$1strong>');
 }
 function hexToRgba(hex, alpha) {
   const h = (hex || '#8B949E').replace('#','');
@@ -3842,8 +3845,19 @@ function getCompanyMeta(company) {
   if (c) return { label: c.name || 'Other', abbr: (c.abbr || c.name || 'OTH').toString(), color: c.color || '#8B949E' };
   return BUILT_IN_COMPANIES.other;
 }
+// Turns a name into a safe id. Names with non-English letters (Arabic, for
+// example) get a short code made from the full name, so two different names
+// never end up sharing one record.
+function nameToId(name) {
+  const clean = (name || '').trim().toLowerCase();
+  const slug = clean.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!/[^\x00-\x7f]/.test(clean)) return slug;
+  let h = 5381;
+  for (const ch of clean) h = ((h * 33) ^ ch.codePointAt(0)) >>> 0;
+  return (slug ? slug + '-' : 'n-') + h.toString(36);
+}
 function slugifyCompanyName(name) {
-  let s = (name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-+|-+$)/g, '');
+  let s = nameToId(name);
   if (!s) s = 'company';
   if (BUILT_IN_COMPANIES[s]) s = s + '-co';
   return s;
@@ -3883,8 +3897,8 @@ function renderDashboard() {
   }
   feed.innerHTML = activity.slice(0, 12).map(a => `
     <div class="activity-item">
-      <div class="act-dot dot-${a.color || 'green'}"></div>
-      <div class="act-msg">${a.msg}</div>
+      <div class="act-dot dot-${escapeHtml(a.color || 'green')}"></div>
+      <div class="act-msg">${safeLogHtml(a.msg)}</div>
       <div class="act-time">${fmtTime(a.ts)}</div>
     </div>`).join('');
 }
@@ -3905,13 +3919,13 @@ function renderTable() {
   empty.style.display = 'none';
   tbody.innerHTML = filtered.map(b => `
     <tr>
-      <td><span class="serial-tag">${b.serial}</span></td>
+      <td><span class="serial-tag">${escapeHtml(b.serial)}</span></td>
       <td>${companyBadge(b.company)}</td>
-      <td>${b.type || '<span style="color:var(--text-muted)">—</span>'}</td>
+      <td>${b.type ? escapeHtml(b.type) : '<span style="color:var(--text-muted)">—</span>'}</td>
       <td>${b.refurbished ? '<span class="badge-refurb">♻️ Refurbished</span>' : '<span style="color:var(--text-muted);font-size:12px;">New</span>'}</td>
-      <td>${b.location || '<span style="color:var(--text-muted)">—</span>'}</td>
+      <td>${b.location ? escapeHtml(b.location) : '<span style="color:var(--text-muted)">—</span>'}</td>
       <td>${badge(b.status)}</td>
-      <td class="muted">${b.date || '—'}</td>
+      <td class="muted">${escapeHtml(b.date || '—')}</td>
       <td style="white-space:nowrap;">
         <button class="action-btn" title="View details" onclick="openDetail('${b.id}')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -3937,15 +3951,15 @@ function openDetail(id) {
   document.getElementById('modal-serial').textContent = b.serial;
   const loc = [b.location, b.shelf, b.slot].filter(Boolean).join(' · ') || '—';
   document.getElementById('modal-body').innerHTML = `
-    <div class="detail-pair"><span class="dp-label">Serial no.</span><span class="serial-tag">${b.serial}</span></div>
+    <div class="detail-pair"><span class="dp-label">Serial no.</span><span class="serial-tag">${escapeHtml(b.serial)}</span></div>
     <div class="detail-pair"><span class="dp-label">Client</span>${companyBadge(b.company)}</div>
     <div class="detail-pair"><span class="dp-label">Condition</span>${b.refurbished ? '<span class="badge-refurb">♻️ Refurbished</span>' : '<span style="color:var(--text-secondary)">New</span>'}</div>
-    <div class="detail-pair"><span class="dp-label">Type</span><span>${b.type || '—'}</span></div>
-    <div class="detail-pair"><span class="dp-label">Location</span><span>${loc}</span></div>
+    <div class="detail-pair"><span class="dp-label">Type</span><span>${escapeHtml(b.type || '—')}</span></div>
+    <div class="detail-pair"><span class="dp-label">Location</span><span>${escapeHtml(loc)}</span></div>
     <div class="detail-pair"><span class="dp-label">Status</span>${badge(b.status)}</div>
-    <div class="detail-pair"><span class="dp-label">Date made</span><span>${b.date || '—'}</span></div>
-    <div class="detail-pair"><span class="dp-label">Added by</span><span>${b.createdBy || '—'}</span></div>
-    <div class="detail-pair"><span class="dp-label">Notes</span><span style="text-align:right;max-width:260px;">${b.notes || '—'}</span></div>
+    <div class="detail-pair"><span class="dp-label">Date made</span><span>${escapeHtml(b.date || '—')}</span></div>
+    <div class="detail-pair"><span class="dp-label">Added by</span><span>${escapeHtml(b.createdBy || '—')}</span></div>
+    <div class="detail-pair"><span class="dp-label">Notes</span><span style="text-align:right;max-width:260px;">${escapeHtml(b.notes || '—')}</span></div>
     <div class="modal-section-title">Barcode</div>
     <div style="background:#fff;border-radius:8px;padding:10px;display:flex;justify-content:center;">
       <svg id="modal-barcode"></svg>
@@ -3958,7 +3972,7 @@ function openDetail(id) {
     ${(b.history || []).slice().reverse().map(h => `
       <div class="history-entry">
         <span class="h-time">${fmtFull(h.ts)}</span>
-        <span class="h-msg">${h.msg}</span>
+        <span class="h-msg">${escapeHtml(h.msg)}</span>
       </div>`).join('')}`;
   document.getElementById('detail-overlay').classList.add('open');
   try { JsBarcode('#modal-barcode', b.barcodeValue || b.serial, { format: 'CODE128', displayValue: true, width: 2, height: 46, fontSize: 12, margin: 4 }); } catch(e) {}
@@ -4017,7 +4031,7 @@ function renderSettings() {
   if (!document.getElementById('page-settings')) return;
   const el = document.getElementById('loc-chips');
   el.innerHTML = locations.length
-    ? locations.map((l, i) => `<span class="location-chip">${l}<button class="admin-only" onclick="removeLocation(${i})"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></span>`).join('')
+    ? locations.map((l, i) => `<span class="location-chip">${escapeHtml(l)}<button class="admin-only" onclick="removeLocation(${i})"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></span>`).join('')
     : '<p style="font-size:13px;color:var(--text-muted);">No locations yet.</p>';
   updateDatalist();
 }
@@ -4039,7 +4053,7 @@ function removeLocation(i) {
 }
 function updateDatalist() {
   const dl = document.getElementById('locations-list');
-  if (dl) dl.innerHTML = locations.map(l => `<option value="${l}">`).join('');
+  if (dl) dl.innerHTML = locations.map(l => `<option value="${escapeHtml(l)}">`).join('');
 }
 function refreshCompanyFilterOptions() {
   const sel = document.getElementById('filter-company');
@@ -4285,7 +4299,7 @@ async function confirmOrderLineNewCompany(idx) {
         name, abbr, color: line.newColor,
         createdAt: Date.now(), createdBy: currentUserEmail || 'unknown'
       });
-      log(`New client company <strong>${escapeHtml(name)}</strong> created`, 'blue');
+      log(`New client company <strong>${name}</strong> created`, 'blue');
     }
     line.company = id;
     line.creatingNew = false;
@@ -4550,8 +4564,8 @@ function renderOrdersPage() {
         <div class="order-card-head-left">
           ${headBadges}
           <div>
-            <div class="order-num">${o.orderId}</div>
-            <div class="order-meta">${fmtFull(o.createdAt)} · by ${o.createdBy || '—'}</div>
+            <div class="order-num">${escapeHtml(o.orderId)}</div>
+            <div class="order-meta">${fmtFull(o.createdAt)} · by ${escapeHtml(o.createdBy || '—')}</div>
           </div>
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;">
@@ -4564,28 +4578,28 @@ function renderOrdersPage() {
       </div>
       ${oLines.length > 1 ? `<div style="padding:0 20px 4px;display:flex;flex-wrap:wrap;">${lineBreakdown}</div>` : ''}
       <div class="order-card-body">
-        <div class="order-stat"><span class="order-stat-label">Qty</span><span class="order-stat-val">${o.qty}</span></div>
-        <div class="order-stat"><span class="order-stat-label">Type</span><span class="order-stat-val" style="font-size:13px;">${o.type || '—'}</span></div>
-        <div class="order-stat"><span class="order-stat-label">Ref</span><span class="order-stat-val" style="font-size:13px;">${o.ref || '—'}</span></div>
+        <div class="order-stat"><span class="order-stat-label">Qty</span><span class="order-stat-val">${escapeHtml(o.qty)}</span></div>
+        <div class="order-stat"><span class="order-stat-label">Type</span><span class="order-stat-val" style="font-size:13px;">${escapeHtml(o.type || '—')}</span></div>
+        <div class="order-stat"><span class="order-stat-label">Ref</span><span class="order-stat-val" style="font-size:13px;">${escapeHtml(o.ref || '—')}</span></div>
         <div class="order-stat"><span class="order-stat-label">Condition</span><span class="order-stat-val" style="font-size:13px;">${o.isRefurb ? '♻️ Refurb' : '✅ New'}</span></div>
         <div class="order-stat"><span class="order-stat-label">Unit price</span><span class="order-stat-val" style="font-size:13px;">AED ${o.unitPrice||0}</span></div>
         <div class="order-stat"><span class="order-stat-label">Total value</span><span class="order-stat-val" style="font-size:13px;color:var(--accent);">AED ${((o.unitPrice||0)*(o.qty||0)).toLocaleString()}</span></div>
         <div class="order-stat"><span class="order-stat-label">Payment</span><span class="order-stat-val" style="font-size:12px;">${o.paymentStatus==='paid'?'<span style="color:var(--accent)">✓ Paid</span>':o.paymentStatus==='overdue'?'<span style="color:var(--red)">⚠ Overdue</span>':'<span style="color:var(--amber)">⏳ Pending</span>'}</span></div>
-        <div class="order-stat"><span class="order-stat-label">Location</span><span class="order-stat-val" style="font-size:13px;">${o.location || '—'}</span></div>
+        <div class="order-stat"><span class="order-stat-label">Location</span><span class="order-stat-val" style="font-size:13px;">${escapeHtml(o.location || '—')}</span></div>
       </div>
       <div class="order-actions">
-        <button class="btn-primary" onclick="openOrderStickers('${o.orderId}')">
+        <button class="btn-primary" onclick="openOrderStickers('${escapeHtml(o.orderId)}')">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9V2h12v7M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2M6 14h12v8H6z"/></svg>
           Print ${o.qty} stickers
         </button>
-        <button class="btn-ghost" onclick="viewOrderBoxes('${o.orderId}')">View boxes</button>
-        <button class="btn-ghost admin-only" style="color:var(--text-secondary);" onclick="openOrderModal('${o.orderId}')">
+        <button class="btn-ghost" onclick="viewOrderBoxes('${escapeHtml(o.orderId)}')">View boxes</button>
+        <button class="btn-ghost admin-only" style="color:var(--text-secondary);" onclick="openOrderModal('${escapeHtml(o.orderId)}')">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4z"/></svg>
           Edit
         </button>
         ${o.sold
           ? `<button class="btn-ghost" disabled style="opacity:0.6;cursor:default;color:var(--blue);">✓ Sold${o.soldAt ? ' · ' + fmtFull(o.soldAt) : ''}</button>`
-          : `<button class="btn-ghost" style="color:var(--blue);" onclick="markOrderSold('${o.orderId}')">
+          : `<button class="btn-ghost" style="color:var(--blue);" onclick="markOrderSold('${escapeHtml(o.orderId)}')">
                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg>
                Mark as sold
              </button>`}
@@ -4627,8 +4641,8 @@ function buildStickerHTML(b, idPrefix) {
         ${b.refurbished ? '<div class="sticker-refurb-label">♻ REFURBISHED</div>' : ''}
         <canvas id="qr-${p}${b.id}" class="sticker-qr"></canvas>
         <svg id="stk-${p}${b.id}" style="max-width:100%;"></svg>
-        <div class="sticker-serial">${b.serial}</div>
-        ${b.type ? `<div style="font-size:10px;color:#555;">${b.type}</div>` : ''}
+        <div class="sticker-serial">${escapeHtml(b.serial)}</div>
+        ${b.type ? `<div style="font-size:10px;color:#555;">${escapeHtml(b.type)}</div>` : ''}
       </div>
     </div>`;
 }
@@ -4681,7 +4695,7 @@ function printStickers() {
 }
 
 // Records that stickers were sent to print — bumps a small per-box counter,
-// a per-order counter, persists both to Firestore, and writes a single audit entry for the batch.
+// a per-order counter, persists both to the backend, and writes a single audit entry for the batch.
 async function recordPrintEvent() {
   const list = currentStickerBoxes || [];
   if (!list.length) return;
@@ -4955,11 +4969,11 @@ function renderAnalytics() {
     else if (age > 7) { ageCls='age-ok'; ageLbl=age+'d'; }
     else { ageLbl=age+'d'; }
     return `<tr>
-      <td><span class="serial-tag">${b.serial}</span></td>
+      <td><span class="serial-tag">${escapeHtml(b.serial)}</span></td>
       <td>${companyBadge(b.company)}</td>
-      <td style="color:var(--text-secondary);font-size:13px;">${b.type||'—'}</td>
-      <td style="color:var(--text-secondary);font-size:13px;">${b.location||'—'}</td>
-      <td style="color:var(--text-secondary);font-size:12.5px;">${b.date||'—'}</td>
+      <td style="color:var(--text-secondary);font-size:13px;">${escapeHtml(b.type||'—')}</td>
+      <td style="color:var(--text-secondary);font-size:13px;">${escapeHtml(b.location||'—')}</td>
+      <td style="color:var(--text-secondary);font-size:12.5px;">${escapeHtml(b.date||'—')}</td>
       <td><span class="age-pill ${ageCls}">${ageLbl}</span></td>
       <td>${badge(b.status)}</td>
     </tr>`;
@@ -5044,17 +5058,17 @@ function renderSales() {
     const clientCell = oLines.length === 1 ? companyBadge(oLines[0].company)
       : `<div style="display:flex;flex-wrap:wrap;gap:3px;">${oLines.map(l=>companyBadge(l.company)).join('')}</div>`;
     return `<tr>
-      <td><span class="serial-tag" style="font-size:11.5px;">${o.orderId}</span></td>
+      <td><span class="serial-tag" style="font-size:11.5px;">${escapeHtml(o.orderId)}</span></td>
       <td>${clientCell}</td>
-      <td style="font-weight:600;">${o.qty}</td>
-      <td class="muted">${o.type||'—'}</td>
+      <td style="font-weight:600;">${escapeHtml(o.qty)}</td>
+      <td class="muted">${escapeHtml(o.type||'—')}</td>
       <td class="muted">AED ${o.unitPrice||0}</td>
       <td style="font-weight:600;color:var(--accent);">AED ${price.toLocaleString()}</td>
       <td>${payBadge}</td>
       <td class="muted" style="font-size:12px;">${o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'}) : '—'}</td>
-      <td class="muted" style="font-size:12px;">${o.ref||'—'}</td>
+      <td class="muted" style="font-size:12px;">${escapeHtml(o.ref||'—')}</td>
       <td>
-        <button class="pay-toggle" onclick="cyclePayment('${o.orderId}')">Change</button>
+        <button class="pay-toggle" onclick="cyclePayment('${escapeHtml(o.orderId)}')">Change</button>
       </td>
     </tr>`;
   }).join('');
@@ -5296,8 +5310,8 @@ function renderAuditPage() {
     const timeStr = d.toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit' });
     return `<tr>
       <td class="muted" style="font-size:12.5px;white-space:nowrap;">${dateStr}<br/><span style="color:var(--text-muted);">${timeStr}</span></td>
-      <td class="audit-event-cell">${a.msg}</td>
-      <td class="audit-user-cell">${a.user || 'unknown'}</td>
+      <td class="audit-event-cell">${safeLogHtml(a.msg)}</td>
+      <td class="audit-user-cell">${escapeHtml(a.user || 'unknown')}</td>
     </tr>`;
   }).join('');
 }
@@ -5426,8 +5440,8 @@ function renderBillingPage() {
 
   tbody.innerHTML = list.map(i => `
     <tr>
-      <td style="font-family:'JetBrains Mono',monospace;font-size:12.5px;">${i.invoiceNumber||i.id}</td>
-      <td>${i.customerName||'—'}</td>
+      <td style="font-family:'JetBrains Mono',monospace;font-size:12.5px;">${escapeHtml(i.invoiceNumber||i.id)}</td>
+      <td>${escapeHtml(i.customerName||'—')}</td>
       <td class="muted">${i.invoiceDate ? new Date(i.invoiceDate).toLocaleDateString('en-GB') : ''}</td>
       <td class="muted">${i.dueDate ? new Date(i.dueDate).toLocaleDateString('en-GB') : '—'}</td>
       <td style="font-weight:600;">${fmtAEDInv(i.total)}</td>
@@ -5454,7 +5468,7 @@ function renderBillingPage() {
 
 // ── Customers (saved details, auto-filled on invoices) ─────────────
 function customerSlug(name) {
-  return (name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || ('customer-' + Date.now());
+  return nameToId(name) || ('customer-' + Date.now());
 }
 
 // Keeps the <datalist> on the invoice modal's customer-name field up to date
@@ -5481,7 +5495,7 @@ function onInvoiceCustomerNameInput() {
 // Called after an invoice is saved — creates or refreshes the saved customer record
 // so their details come up automatically next time. Never blocks the invoice save.
 // Returns true/false so the caller can warn the user if this step failed
-// (most commonly: the Firestore security rules don't yet allow writes to 'customers').
+// (for example, the backend was unreachable).
 async function upsertCustomerFromInvoice(inv) {
   const name = (inv.customerName || '').trim();
   if (!name) return true;
@@ -5625,7 +5639,7 @@ function renderInvoiceImportOptions() {
   sel.innerHTML = '<option value="">— Select an order to prefill —</option>' +
     [...orders].sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)).map(o => {
       const summary = getOrderLines(o).map(l => `${l.qty} ${companyLabel(l.company)}`).join(' + ');
-      return `<option value="${o.orderId}">${o.orderId} — ${summary}</option>`;
+      return `<option value="${escapeHtml(o.orderId)}">${escapeHtml(o.orderId)} — ${escapeHtml(summary)}</option>`;
     }).join('');
 }
 function importInvoiceFromOrder(orderId) {
@@ -5669,9 +5683,9 @@ function renderInvoiceItemRows() {
   if (!body) return;
   body.innerHTML = invoiceItemsDraft.map(it => `
     <tr>
-      <td><input type="text" value="${(it.description||'').replace(/"/g,'&quot;')}" placeholder="e.g. Standard fiberglass box" oninput="updateInvoiceItemField(${it.id},'description',this.value)" /></td>
-      <td class="num"><input type="number" class="qty" min="0" step="1" value="${it.qty}" oninput="updateInvoiceItemField(${it.id},'qty',this.value)" /></td>
-      <td class="num"><input type="number" class="price" min="0" step="0.01" value="${it.unitPrice}" oninput="updateInvoiceItemField(${it.id},'unitPrice',this.value)" /></td>
+      <td><input type="text" value="${escapeHtml(it.description)}" placeholder="e.g. Standard fiberglass box" oninput="updateInvoiceItemField(${it.id},'description',this.value)" /></td>
+      <td class="num"><input type="number" class="qty" min="0" step="1" value="${escapeHtml(it.qty)}" oninput="updateInvoiceItemField(${it.id},'qty',this.value)" /></td>
+      <td class="num"><input type="number" class="price" min="0" step="0.01" value="${escapeHtml(it.unitPrice)}" oninput="updateInvoiceItemField(${it.id},'unitPrice',this.value)" /></td>
       <td class="num inv-item-total" id="inv-item-total-${it.id}">${fmtAEDInv((parseFloat(it.qty)||0)*(parseFloat(it.unitPrice)||0))}</td>
       <td><button type="button" class="inv-item-remove" onclick="removeInvoiceItemRow(${it.id})" title="Remove item">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
@@ -5797,7 +5811,7 @@ async function submitInvoice() {
     const customerSaved = await upsertCustomerFromInvoice(invoice);
     closeInvoiceModal();
     if (!customerSaved) {
-      alert("The invoice saved fine, but this customer's details couldn't be saved for next time.\n\nThis usually means your Firestore security rules don't yet allow writes to the 'customers' collection — add a rule for it the same way 'invoices' is already allowed, then try again.");
+      alert("The invoice saved fine, but this customer's details couldn't be saved for next time.\n\nCheck your connection and save the invoice again.");
     }
   } catch (e) {
     errEl.textContent = 'Error: ' + e.message;
@@ -5885,8 +5899,8 @@ function buildInvoiceDocHtml(inv) {
   const [statusLabel, statusCls] = statusMap[inv.paymentStatus] || statusMap.unpaid;
   const itemsRows = (inv.items||[]).map(it => `
     <tr>
-      <td>${it.description||''}</td>
-      <td class="num">${it.qty}</td>
+      <td>${escapeHtml(it.description||'')}</td>
+      <td class="num">${escapeHtml(it.qty)}</td>
       <td class="num">${fmtAEDInv(it.unitPrice)}</td>
       <td class="num">${fmtAEDInv((parseFloat(it.qty)||0)*(parseFloat(it.unitPrice)||0))}</td>
     </tr>
@@ -5894,18 +5908,18 @@ function buildInvoiceDocHtml(inv) {
   return `
     <div class="invoice-doc-head">
       <div>
-        <div class="invoice-doc-brand">${businessInfo.name || 'Zajil Fiber Glass Manufacturing'}</div>
+        <div class="invoice-doc-brand">${escapeHtml(businessInfo.name || 'Zajil Fiber Glass Manufacturing')}</div>
         <div class="invoice-doc-brand-sub">
-          ${businessInfo.address ? businessInfo.address + '<br/>' : ''}
-          ${businessInfo.phone ? businessInfo.phone + '<br/>' : ''}
-          ${businessInfo.email ? businessInfo.email + '<br/>' : ''}
-          ${businessInfo.trn ? 'TRN: ' + businessInfo.trn : ''}
+          ${businessInfo.address ? escapeHtml(businessInfo.address) + '<br/>' : ''}
+          ${businessInfo.phone ? escapeHtml(businessInfo.phone) + '<br/>' : ''}
+          ${businessInfo.email ? escapeHtml(businessInfo.email) + '<br/>' : ''}
+          ${businessInfo.trn ? 'TRN: ' + escapeHtml(businessInfo.trn) : ''}
         </div>
       </div>
       <div class="invoice-doc-title">
         <h1>INVOICE</h1>
         <div class="invoice-doc-meta">
-          <b>${inv.invoiceNumber || inv.id}</b><br/>
+          <b>${escapeHtml(inv.invoiceNumber || inv.id)}</b><br/>
           Date: ${dateStr}<br/>
           Due: ${dueStr}
         </div>
@@ -5915,11 +5929,11 @@ function buildInvoiceDocHtml(inv) {
     <div class="invoice-doc-parties">
       <div>
         <div class="invoice-doc-party-label">Bill to</div>
-        <div class="invoice-doc-party-name">${inv.customerName||''}</div>
-        ${inv.customerAddress ? `<div class="invoice-doc-party-line">${inv.customerAddress}</div>` : ''}
-        ${inv.customerPhone ? `<div class="invoice-doc-party-line">${inv.customerPhone}</div>` : ''}
-        ${inv.customerEmail ? `<div class="invoice-doc-party-line">${inv.customerEmail}</div>` : ''}
-        ${inv.customerTRN ? `<div class="invoice-doc-party-line">TRN: ${inv.customerTRN}</div>` : ''}
+        <div class="invoice-doc-party-name">${escapeHtml(inv.customerName||'')}</div>
+        ${inv.customerAddress ? `<div class="invoice-doc-party-line">${escapeHtml(inv.customerAddress)}</div>` : ''}
+        ${inv.customerPhone ? `<div class="invoice-doc-party-line">${escapeHtml(inv.customerPhone)}</div>` : ''}
+        ${inv.customerEmail ? `<div class="invoice-doc-party-line">${escapeHtml(inv.customerEmail)}</div>` : ''}
+        ${inv.customerTRN ? `<div class="invoice-doc-party-line">TRN: ${escapeHtml(inv.customerTRN)}</div>` : ''}
       </div>
     </div>
     <table class="inv-print-table">
@@ -5930,11 +5944,11 @@ function buildInvoiceDocHtml(inv) {
       <table>
         <tr><td>Subtotal</td><td class="val">${fmtAEDInv(inv.subtotal)}</td></tr>
         ${inv.discount ? `<tr><td>Discount</td><td class="val">-${fmtAEDInv(inv.discount)}</td></tr>` : ''}
-        <tr><td>Tax / VAT (${inv.taxPercent||0}%)</td><td class="val">${fmtAEDInv(inv.tax)}</td></tr>
+        <tr><td>Tax / VAT (${escapeHtml(inv.taxPercent||0)}%)</td><td class="val">${fmtAEDInv(inv.tax)}</td></tr>
         <tr class="grand"><td>Total due</td><td class="val">${fmtAEDInv(inv.total)}</td></tr>
       </table>
     </div>
-    ${inv.notes ? `<div class="invoice-doc-notes">${inv.notes.replace(/</g,'&lt;')}</div>` : ''}
+    ${inv.notes ? `<div class="invoice-doc-notes">${escapeHtml(inv.notes)}</div>` : ''}
     <div class="invoice-doc-footer">Thank you for your business.</div>
   `;
 }
